@@ -74,13 +74,24 @@ def compute_hash(text: str) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
-def extract_container_html_and_links(html: str):
+from urllib.parse import urljoin
+
+def extract_container_html_and_links(html: str, base_url: str):
+    """Return container HTML and a set of normalized absolute hrefs.
+    Normalizing ensures relative links compare correctly to baselines.
+    """
     soup = BeautifulSoup(html, "html.parser")
     container = soup.find("main") or soup.find(id="content") or soup.body or soup
     container_html = str(container)
     links = set()
     for a in container.find_all("a", href=True):
-        links.add(a["href"])
+        href = a["href"].strip()
+        # Normalize to absolute URL using base_url; keeps comparisons consistent
+        try:
+            abs_url = urljoin(base_url, href)
+        except Exception:
+            abs_url = href
+        links.add(abs_url)
     return container_html, links
 
 
@@ -126,7 +137,7 @@ async def check_and_alert(url_key: str, info: dict) -> bool:
         await save_tracked()
         return False
 
-    container_html, links = extract_container_html_and_links(html)
+    container_html, links = extract_container_html_and_links(html, fetch_url)
     new_hash = compute_hash(container_html)
     baseline_hash = info.get("baseline_hash")
     baseline_links = set(info.get("baseline_links", []))
@@ -142,32 +153,40 @@ async def check_and_alert(url_key: str, info: dict) -> bool:
         return False
 
     changed = False
-    reasons = []
 
-    # Twitter-specific: only alert on new "status" links (new tweets)
+    # Normalize baseline links relative to the fetched URL to avoid mismatches
+    normalized_baseline_links = set()
+    for href in baseline_links:
+        try:
+            normalized_baseline_links.add(urljoin(fetch_url, href))
+        except Exception:
+            normalized_baseline_links.add(href)
+
+    # Compute added links
+    added_links = links - normalized_baseline_links
+
+    # Twitter-specific: detect new tweet/status links
+    added_status = set()
     if info.get("type") == "twitter":
         def _status_links(hrefs):
-            return set(h for h in hrefs if "status" in h)
+            return set(h for h in hrefs if "/status/" in h and "twitter.com" in h)
         new_status_links = _status_links(links)
-        baseline_status_links = _status_links(baseline_links)
+        baseline_status_links = _status_links(normalized_baseline_links)
         added_status = new_status_links - baseline_status_links
-        if added_status:
-            changed = True
-            reasons.append("new_tweet_links")
-        else:
+        if not added_status:
+            # No new tweets; update last_checked and exit
             async with tracked_lock:
                 if url_key in tracked:
                     tracked[url_key]["last_checked"] = now_iso()
             await save_tracked()
             return False
+        changed = True
 
-    # Default detection for Booth/other items
-    if new_hash != baseline_hash:
+    # For Booth/other content: consider added links or hash changes as updates
+    if added_links:
         changed = True
-        reasons.append("content_hash_changed")
-    if links != baseline_links:
+    elif new_hash != baseline_hash:
         changed = True
-        reasons.append("links_changed")
 
     if not changed:
         async with tracked_lock:
@@ -176,7 +195,7 @@ async def check_and_alert(url_key: str, info: dict) -> bool:
         await save_tracked()
         return False
 
-    # Update baseline and send alerts
+    # Update baseline
     async with tracked_lock:
         if url_key in tracked:
             tracked[url_key]["baseline_hash"] = new_hash
@@ -185,7 +204,23 @@ async def check_and_alert(url_key: str, info: dict) -> bool:
     await save_tracked()
 
     ts_unix = int(datetime.now(timezone.utc).timestamp())
-    reason_str = ",".join(reasons)
+
+    # Build concise alert: label + new links if available
+    if added_status:
+        label = "New Tweet"
+        items = sorted(added_status)
+    elif added_links:
+        label = "New Content"
+        items = sorted(added_links)
+    else:
+        label = "Updated Content"
+        items = []
+
+    if items:
+        items_text = "\n".join(items)
+        alert_text = f"{label}: {fetch_url}\nDetected at <t:{ts_unix}:F>\n{items_text}"
+    else:
+        alert_text = f"{label}: {fetch_url}\nDetected at <t:{ts_unix}:F>"
 
     # Channel alert
     channel = bot.get_channel(channel_id) if channel_id else None
@@ -196,7 +231,6 @@ async def check_and_alert(url_key: str, info: dict) -> bool:
             logger.warning(f"Unable to fetch channel {channel_id}: {e}")
             channel = None
 
-    alert_text = f"An update or new item has been detected!\n{fetch_url}\nDetected at <t:{ts_unix}:F>\nReason: {reason_str}"
     if channel:
         try:
             await channel.send(alert_text)
