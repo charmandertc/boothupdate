@@ -225,7 +225,7 @@ async def _safe_check_and_alert(key: str, info: dict):
 
 # --- Monitoring loop ---
 
-@tasks.loop(seconds=300.0)
+@tasks.loop(seconds=10.0)
 async def monitor_loop():
     async with tracked_lock:
         items = list(tracked.items())
@@ -507,13 +507,11 @@ class Owner(commands.Cog, name="Owner"):
                 await message.channel.send(f"Sync failed: {e}")
 
 
-try:
-    bot.add_cog(Owner(bot))
-except Exception:
-    async def _add_owner():
-        await bot.wait_until_ready()
-        bot.add_cog(Owner(bot))
-    asyncio.create_task(_add_owner())
+async def _add_owner_cog():
+    await bot.wait_until_ready()
+    await bot.add_cog(Owner(bot))
+
+asyncio.create_task(_add_owner_cog())
 
 
 # --- Bot startup ---
