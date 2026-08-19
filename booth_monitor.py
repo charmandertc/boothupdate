@@ -507,19 +507,19 @@ class Owner(commands.Cog, name="Owner"):
                 await message.channel.send(f"Sync failed: {e}")
 
 
-async def _add_owner_cog():
-    await bot.wait_until_ready()
-    await bot.add_cog(Owner(bot))
-
-asyncio.create_task(_add_owner_cog())
-
-
 # --- Bot startup ---
 
 @bot.event
 async def on_ready():
     logger.info(f"Logged in as {bot.user} (id: {bot.user.id})")
     load_tracked()
+    
+    # Add Owner cog for mention-based sync
+    try:
+        await bot.add_cog(Owner(bot))
+        logger.info("Owner cog registered")
+    except Exception:
+        logger.exception("Failed to add Owner cog")
     
     try:
         if TEST_GUILD_ID:
