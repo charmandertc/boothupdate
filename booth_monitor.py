@@ -155,6 +155,27 @@ async def check_and_alert(url_key: str, info: dict, do_push: bool = False) -> bo
 
     changed = False
     reasons = []
+
+    # Twitter-specific detection: only consider new tweet/status links as updates
+    if info.get("type") == "twitter":
+        def _status_links(hrefs):
+            return set(h for h in hrefs if "status" in h)
+        new_status_links = _status_links(links)
+        baseline_status_links = _status_links(baseline_links)
+        added_status = new_status_links - baseline_status_links
+        if added_status:
+            changed = True
+            reasons.append("new_tweet_links")
+        else:
+            # No new tweets; update last_checked and skip alerting
+            async with tracked_lock:
+                if url_key in tracked:
+                    tracked[url_key]["last_checked"] = now_iso()
+            await save_tracked()
+            logger.debug(f"No new tweets for {url_key}")
+            return False
+
+    # Default detection for non-twitter items
     if new_hash != baseline_hash:
         changed = True
         reasons.append("content_hash_changed")
@@ -352,16 +373,37 @@ async def list_tracked(interaction: discord.Interaction):
 
 
 @bot.tree.command(name="untrack", description="Stop tracking a URL or handle")
-@app_commands.describe(key="The URL or twitter key to stop tracking")
+@app_commands.describe(key="The URL, handle, or stored key to stop tracking")
 async def untrack(interaction: discord.Interaction, key: str):
     await interaction.response.defer(thinking=False)
+    k = key.strip()
+    candidates = []
+    candidates.append(k)
+    # Twitter handle forms
+    if k.startswith("@"): candidates.append(f"twitter:{k.lstrip('@')}")
+    # URL forms
+    if k.startswith("http://") or k.startswith("https://"):
+        if "twitter.com" in k:
+            handle = k.rstrip("/").split("/")[-1]
+            candidates.append(f"twitter:{handle}")
+        if "booth.pm" in k:
+            candidates.append(k.rstrip("/"))
+    else:
+        candidates.append(f"twitter:{k.lstrip('@')}")
+        candidates.append(k.rstrip("/"))
+
+    found = None
     async with tracked_lock:
-        if key not in tracked:
+        for c in candidates:
+            if c in tracked:
+                found = c
+                break
+        if not found:
             await interaction.followup.send("That item is not tracked.", ephemeral=True)
             return
-        del tracked[key]
+        del tracked[found]
     await save_tracked()
-    await interaction.followup.send(f"Stopped tracking {key}.", ephemeral=False)
+    await interaction.followup.send(f"Stopped tracking {found}.", ephemeral=False)
 
 
 @bot.tree.command(name="test", description="Run immediate checks (won't push)")
